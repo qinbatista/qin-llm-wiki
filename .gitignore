@@ -7,3 +7,10 @@ dist/
 build/
 *.egg-info/
 Cache/
+
+# Share stable AI-index Cache ownership rules.
+!/.agents/skills/ai-index/cache/
+/.agents/skills/ai-index/cache/*
+!/.agents/skills/ai-index/cache/.gitignore
+!/.agents/skills/ai-index/cache/README.md
+!/.agents/skills/ai-index/cache/owners.json
