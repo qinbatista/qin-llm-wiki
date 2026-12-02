@@ -11,10 +11,15 @@ LINT_SPECIFICATION = importlib.util.spec_from_file_location("memory_lint", MEMOR
 LINT = importlib.util.module_from_spec(LINT_SPECIFICATION)
 LINT_SPECIFICATION.loader.exec_module(LINT)
 GENERATED_VAULT_ROOT = MEMORY_ROOT.parent
-TEST_CACHE_ROOT = Path(os.environ.get("QIN_LLM_WIKI_TEST_CACHE", GENERATED_VAULT_ROOT / "Cache" / "tmp-memory-lint-runtime")).expanduser().resolve()
+CONFIGURED_TEST_CACHE = os.environ.get("QIN_LLM_WIKI_TEST_CACHE")
+TEST_CACHE_ROOT = Path(CONFIGURED_TEST_CACHE or (GENERATED_VAULT_ROOT / "Cache" / "temp-memory-lint-runtime")).expanduser().resolve()
 
 
 class MemoryLintTests(unittest.TestCase):
+    @classmethod
+    def tearDownClass(cls):
+        if not CONFIGURED_TEST_CACHE and TEST_CACHE_ROOT.is_dir() and not any(TEST_CACHE_ROOT.iterdir()):
+            TEST_CACHE_ROOT.rmdir()
     def setUp(self):
         TEST_CACHE_ROOT.mkdir(parents=True, exist_ok=True)
         self.case_root = TEST_CACHE_ROOT / self._testMethodName

@@ -10,9 +10,10 @@ retention changes and deletion. Missing paths disappear on refresh.
   builds, copied projects and other intermediates immediately when the user's
   actual objective and necessary output handoff finish. A verified upload can
   finish the local package's purpose without waiting for unrelated backend work.
-- Local debugging keeps only its actual live inputs; delivered videos or other
-  requested results may remain while disposable test projects are released.
-  Failed, stopped or abandoned task support is due for cleanup after 72 hours
+- Local debugging keeps only its actual live inputs; delete completed task runs
+  immediately upon verified delivery and never mark chat-linked outputs or
+  reports `retained` or `user-hold` without an explicit user request.
+  Failed, stopped or abandoned task support is due for cleanup after 48 hours
   without heartbeat or descendant changes, after fresh native consumer checks.
   Active resources, real recovery dependencies and canonical originals remain
   protected; age alone does not delete them.
