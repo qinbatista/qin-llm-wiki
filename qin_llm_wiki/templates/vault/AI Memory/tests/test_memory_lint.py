@@ -38,10 +38,9 @@ class MemoryLintTests(unittest.TestCase):
 
     def _create_generic_vault(self):
         self.case_root.mkdir(parents=True)
-        self._write_fixture_file("AGENTS.md", "# Generic AI Contract\n\nThis disposable fixture keeps one event in `AI Memory/events.jsonl`, uses `AI Memory/ai_memory.py`, uses `AI Memory/ai_memory.py recall` for the exact project, and keeps the user-selected model. Ending only saves memory; --all-projects is audit-only. Reusable Lessons and Book References are current owners; `auto_classify.py` refreshes bounded candidates and `remove-invalid` rejects valid records.\n\n- [[Start Here]]\n")
-        self._write_fixture_file("CLAUDE.md", "# Claude Entry\n\nAlways read `AGENTS.md`, use `AI Memory/ai_memory.py`, and emit the Memory gate with Reusable Lessons. Do not create duplicate chronology owners.\n\n- [[Start Here]]\n")
-        self._write_fixture_file("GEMINI.md", "# Gemini Entry\n\nGoogle Antigravity and Gemini entry point. Read `AGENTS.md`, query `AI Memory/ai_memory.py` for exact-project recall, and record durable facts without duplicate event stores.\n\n- [[Start Here]]\n")
-        self._write_fixture_file("instruction.md", "# AI Entry\n\n`AGENTS.md` controls this fixture. The Memory gate reads Reusable Lessons, while chronology remains in `AI Memory/events.jsonl`.\n\n- [[Start Here]]\n")
+        self._write_fixture_file("AGENTS.md", "# Memory\n\nSelect the relevant project. See [[Start Here]].\n")
+        for name in ("CLAUDE", "GEMINI", "instruction"):
+            self._write_fixture_file(name + ".md", f"{name} follows [[AGENTS]].\n")
         self._write_fixture_file("Start Here.md", "# Generic Memory Fixture\n\nThis root makes every generic owner reachable without copying a real vault.\n\n- [[Projects/index|Projects]]\n- [[Knowledge/index|Knowledge]]\n- [[Preferences/index|Preferences]]\n- [[Skills/index|Skills]]\n- [[Recent Work]]\n- [[Issues]]\n- [[Memory Dashboard]]\n")
         self._write_fixture_file("Recent Work.md", "# Recent Work\n\nGenerated disposable chronology summary.\n\n<!-- BEGIN AI MEMORY DAILY SUMMARY -->\nNo recent outcome is recorded.\n<!-- END AI MEMORY DAILY SUMMARY -->\n\n- [[Start Here]]\n")
         self._write_fixture_file("Memory Dashboard.md", "# Project Memory Dashboard\n\nGenerated disposable project coverage is currently empty.\n\n- [[Start Here]]\n")
@@ -88,6 +87,43 @@ class MemoryLintTests(unittest.TestCase):
         errors = LINT.inspect_managed_file_access(self.case_root)[1]
         self.assertNotIn("Empty managed file: Projects/Example/.memory.lock", errors)
         self.assertIn("Empty managed file: Projects/Example/empty-note.md", errors)
+
+    def test_entry_points_require_a_real_link_and_ignore_prose_and_code(self):
+        for name in ("CLAUDE.md", "GEMINI.md", "instruction.md"):
+            with self.subTest(name=name):
+                self._write_fixture_file(name, "AGENTS is mentioned. `[[AGENTS]]` or [[Start Here|AGENTS]].\n")
+                self.assertIn(f"Missing link to AGENTS.md in {name}", LINT.inspect_vault(self.case_root)["errors"])
+                self._write_fixture_file(name, f"{name} follows [[AGENTS|Memory]].\n")
+        self.assertEqual(LINT.inspect_vault(self.case_root)["errors"], [])
+
+    def test_parallel_chronology_is_rejected_without_relying_on_instructions(self):
+        self._write_fixture_file("AI Memory/Routing/records.jsonl", '{"schema":1}\n')
+        self._write_fixture_file("Knowledge/Project Learning.md", "Previous evidence remains in History.\n")
+        self.assertEqual(LINT.inspect_vault(self.case_root)["errors"], [])
+        self._write_fixture_file("Projects/other.jsonl", json.dumps(self._valid_event()))
+        (self.case_root / "Activity").mkdir()
+        errors = LINT.inspect_vault(self.case_root)["errors"]
+        self.assertIn("Additional event chronology: Projects/other.jsonl:1", errors)
+        self.assertIn("Legacy clutter remains: Activity", errors)
+
+    def test_numbered_snapshot_requires_complete_byte_exact_history_prefix(self):
+        first = self._valid_event()
+        self._write_events([first, {**first, "event_id": "later", "summary": "Another outcome"}])
+        history = self.case_root / "AI Memory/events.jsonl"
+        original = history.read_bytes()
+        copy = history.with_name("events 2.jsonl")
+        copy.write_bytes(original.splitlines(keepends=True)[0])
+        audit = LINT.inspect_vault(self.case_root)
+        self.assertEqual(audit["errors"], [])
+        self.assertTrue(any("Redundant event snapshot" in item for item in audit["warnings"]))
+        copy.write_bytes(original[:-3])
+        self.assertFalse(LINT._is_numbered_snapshot(self.case_root, copy))
+        changed = original.replace(b"Another outcome", b"Unknown outcome")
+        copy.write_bytes(changed)
+        audit = LINT.inspect_vault(self.case_root)
+        self.assertTrue(any("Additional event chronology" in item for item in audit["errors"]))
+        self.assertEqual(copy.read_bytes(), changed)
+        self.assertEqual(history.read_bytes(), original)
 
     def test_local_markdown_links_make_project_guidance_reachable(self):
         self._write_fixture_file(".agents/skills/ai-index/guide.md", "# Local guidance\n\nRead only the task's exact owner and preserve proof limits.\n")

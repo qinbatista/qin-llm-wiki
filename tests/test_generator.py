@@ -71,13 +71,113 @@ class WikiGeneratorTests(unittest.TestCase):
         self.assertTrue((self.vault_path / "Knowledge" / "Reusable Lessons" / "index.md").is_file())
         self.assertTrue((self.vault_path / "Knowledge" / "Book References" / "index.md").is_file())
 
+    def test_template_files_have_exactly_one_owner_and_no_generated_state(self):
+        from qin_llm_wiki.cli import SEED_FILES, TEMPLATE_ROOT
+
+        self.assertFalse(set(MANAGED_FILES).intersection(SEED_FILES))
+        files = {path.relative_to(TEMPLATE_ROOT).as_posix() for path in TEMPLATE_ROOT.rglob("*")
+                 if path.is_file() and "__pycache__" not in path.parts}
+        self.assertEqual(files, set(MANAGED_FILES) | set(SEED_FILES))
+        self.assertFalse(any(path.endswith(("events.jsonl", "Memory.json")) for path in files))
+
+    def test_verification_scratch_does_not_erase_an_existing_run(self):
+        from qin_llm_wiki.cli import _prepare_disposable_directory
+
+        existing = self.vault_path / "Cache/temp-llm-wiki-architecture/runtime-tests"
+        existing.mkdir(parents=True)
+        (existing / "in-use").write_bytes(b"running")
+        new = _prepare_disposable_directory(self.vault_path, "runtime-tests")
+        self.assertNotEqual(new, existing)
+        self.assertEqual((existing / "in-use").read_bytes(), b"running")
+
+    def test_update_keeps_existing_links_to_memory_entry_headings(self):
+        _write_architecture(self.vault_path, "Example Wiki", False)
+        page = self.vault_path / "Skills/index.md"
+        page.write_bytes(page.read_bytes() + b"\nUse [[AGENTS#Read]] for project recall.\n")
+        (self.vault_path / "AGENTS.md").write_bytes(b"# Existing contract\n\n## Read\n")
+        before = page.read_bytes()
+        _write_architecture(self.vault_path, "Example Wiki", True)
+        self.assertEqual(page.read_bytes(), before)
+        self.assertEqual(verify_vault(self.vault_path, run_runtime=False)["errors"], [])
+
+    def test_capabilities_follow_runtime_apis_instead_of_contract_wording(self):
+        _write_architecture(self.vault_path, "Example Wiki", False)
+        baseline = architecture_signature(self.vault_path)
+        (self.vault_path / "AGENTS.md").write_text("# Contract\n\nFollow the project owner.\n", encoding="utf-8")
+        audit = verify_vault(self.vault_path, run_runtime=False)
+        self.assertEqual(audit["status"], "pass", audit["errors"])
+        self.assertEqual(audit["signature"], baseline)
+        runtime = self.vault_path / "AI Memory/ai_memory.py"
+        runtime.write_text('# def remove_invalid_event(): pass\n"remove-invalid project_result_provenance"\n', encoding="utf-8")
+        changed = architecture_signature(self.vault_path)["capabilities"]
+        self.assertFalse(changed["guarded_exact_id_removal"])
+        self.assertFalse(changed["cross_session_project_results"])
+
+    def test_legacy_guidance_retirement_is_exact_reviewed_and_idempotent(self):
+        from unittest.mock import patch
+        from qin_llm_wiki.cli import LEGACY_GUIDANCE, LEGACY_INDEX
+
+        _write_architecture(self.vault_path, "Example Wiki", False)
+        directory = self.vault_path / LEGACY_INDEX
+        self.assertFalse(directory.exists())
+        directory.mkdir(parents=True)
+        old = b"# {{WIKI_NAME}} memory contract\n\nOld directions.\n"
+        contract = directory / "memory-contract.md"
+        contract.write_bytes(old.replace(b"{{WIKI_NAME}}", b"Example Wiki").replace(b"\n", b"\r\n"))
+        custom = directory / "repository.md"
+        custom.write_bytes(b"Keep these local instructions.\n")
+        before = self._tree_snapshot(self.vault_path)
+        with patch.dict(LEGACY_GUIDANCE, {"memory-contract.md": hashlib.sha256(old).hexdigest()}):
+            preview = _write_architecture(self.vault_path, "Example Wiki", False)
+            self.assertEqual(preview["status"], "drift")
+            self.assertEqual(list(preview["retired_guidance"]), [f"{LEGACY_INDEX}/memory-contract.md"])
+            self.assertEqual(before, self._tree_snapshot(self.vault_path))
+            result = _write_architecture(self.vault_path, "Example Wiki", True)
+            self.assertEqual(result["status"], "written")
+            self.assertFalse(contract.exists())
+            self.assertEqual(custom.read_bytes(), b"Keep these local instructions.\n")
+            self.assertEqual(verify_vault(self.vault_path, run_runtime=False)["errors"], [])
+            self.assertEqual(_write_architecture(self.vault_path, "Example Wiki", False)["written"], [])
+
+    def test_legacy_guidance_symlink_blocks_replacement_before_any_writes(self):
+        self.external_root.mkdir(parents=True)
+        self._make_symlink(self.vault_path / ".agents", self.external_root)
+        before = self._tree_snapshot(self.vault_path)
+        self.assertEqual(_write_architecture(self.vault_path, "Example Wiki", True)["status"], "error")
+        self.assertEqual(self._tree_snapshot(self.vault_path), before)
+        self.assertEqual(list(self.external_root.iterdir()), [])
+
+    @unittest.skipUnless(shutil.which("git"), "Git is required to inspect index blobs")
+    def test_tracked_privacy_gate_checks_staged_content_and_excludes_private_state(self):
+        self.vault_path.mkdir(parents=True)
+
+        def git(*args):
+            subprocess.run(["git", *args], cwd=self.vault_path, check=True, capture_output=True, **hidden_process_options())
+
+        git("init", "-q")
+        page = self.vault_path / "guide.md"
+        page.write_text("temp-task-cache-registry", encoding="utf-8")
+        git("add", "guide.md")
+        self.assertEqual(privacy_check(self.vault_path, tracked=True)["status"], "pass")
+        page.write_text("/" + "home/example/folder", encoding="utf-8")
+        history = self.vault_path / "events.jsonl"
+        history.write_bytes(b"")
+        git("add", "guide.md", "events.jsonl")
+        page.write_text("Unstaged replacement", encoding="utf-8")
+        result = privacy_check(self.vault_path, tracked=True)
+        self.assertEqual({item["pattern"] for item in result["findings"]}, {"posix-home-path", "non-publishable-path"})
+        self.assertNotIn("example/folder", json.dumps(result))
+        self.assertNotIn("Unstaged", json.dumps(result))
+
     def test_deep_verify_runs_lint_runtime_tests_and_disposable_replay(self):
         _write_architecture(self.vault_path, "Example Wiki", False)
         audit = verify_vault(self.vault_path, run_runtime=True)
         check_statuses = {check["check_id"]: check["status"] for check in audit["check_runs"]}
         self.assertEqual(audit["status"], "pass", audit["errors"])
         self.assertEqual(check_statuses, {"architecture-structure": "pass", "vault-integrity": "pass", "runtime-unit-tests": "pass", "record-search-render-replay": "pass"})
-        self.assertFalse((self.vault_path / "Cache" / "temp-llm-wiki-architecture" / "runtime-replay").exists())
+        for key in ("exact_file", "historical_only", "protected_event", "default_store_unchanged"):
+            self.assertIs(audit["check_runs"][-1]["checks"][key], True)
+        self.assertEqual(list((self.vault_path / "Cache" / "temp-llm-wiki-architecture").iterdir()), [])
 
     def test_runtime_preserves_issue_history_and_updates_current_view(self):
         _write_architecture(self.vault_path, "Example Wiki", False)
@@ -130,7 +230,7 @@ class WikiGeneratorTests(unittest.TestCase):
             "Knowledge/Privacy and Safety.md": "# Privacy and Safety\n\nUser-curated privacy note remains.\n\n- Store no credentials, secrets, raw prompts, or private reasoning.\n- Keep public architecture separate from private vaults.\n",
         }
         for relative_path, content in legacy_seed_content.items():
-            (self.vault_path / relative_path).write_text(content, encoding="utf-8")
+            (self.vault_path / relative_path).write_bytes(content.encode("utf-8"))
         shutil.rmtree(self.vault_path / "Knowledge" / "Reusable Lessons")
         shutil.rmtree(self.vault_path / "Knowledge" / "Book References")
         for relative_path in ("AI Memory/auto_classify.py", "AI Memory/tests/test_auto_classify.py", "AI Memory/tests/test_memory_lint.py"):
@@ -139,7 +239,9 @@ class WikiGeneratorTests(unittest.TestCase):
         first_owner_bytes = {relative_path: (self.vault_path / relative_path).read_bytes() for relative_path in legacy_seed_content}
         audit = verify_vault(self.vault_path, run_runtime=True)
         self.assertEqual(updated["status"], "written")
-        self.assertEqual(set(updated["migrated_seed_fragments"]), set(legacy_seed_content))
+        self.assertEqual(set(updated["migrated_seed_fragments"]), {"Knowledge/index.md"})
+        for name in ("Knowledge/Project Learning.md", "Knowledge/Privacy and Safety.md"):
+            self.assertEqual(first_owner_bytes[name], legacy_seed_content[name].encode("utf-8"))
         self.assertTrue(all(check["status"] == "pass" for check in audit["check_runs"]), audit)
         self.assertEqual(audit["status"], "pass", audit["errors"])
         for relative_path, original_content in legacy_seed_content.items():

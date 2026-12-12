@@ -19,9 +19,9 @@ MANAGED_ROOTS = ("Projects", "Preferences", "Knowledge", "Skills", "AI Memory")
 ROOT_ENTRY_FILES = ("Start Here.md", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "instruction.md")
 ALLOW_EMPTY_FILES = {"AI Memory/.lock", "AI Memory/.ending.lock", "AI Memory/Ending Recovery.json.lock", "AI Memory/events.jsonl"}
 TEXT_SUFFIXES = {".md", ".py", ".json", ".jsonl", ".canvas", ".txt", ".yaml", ".yml"}
-FORBIDDEN_PATHS = ("_System", "raw", "Journal", "Archive", "History", "LLM Wiki Home.md", "Knowledge/Activity Index.md", "Knowledge/instruction.md", "Skills/Activity Index.md", "Skills/instruction.md", "Projects/instruction.md")
+FORBIDDEN_PATHS = ("_System", "raw", "Journal", "Archive", "History", "Activity", "LLM Wiki Home.md", "Knowledge/Activity Index.md", "Knowledge/instruction.md", "Skills/Activity Index.md", "Skills/instruction.md", "Projects/instruction.md")
 STALE_FRAGMENTS = ("_System/ai_memory.py", "_System/AI Memory", "Journal/", "Archive/", "Activity Index.md", "History.md", "LLM Wiki Home")
-LEGACY_OWNER_FRAGMENTS = ("event to History", "events to History", "evidence remains in History", "anchor in History", "project hub and History")
+LEGACY_OWNER_FRAGMENTS = ("event to History", "events to History", "anchor in History", "project hub and History")
 GHOST_FILE_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 GHOST_DIRECTORY_NAMES = {"__pycache__", ".pytest_cache"}
 GHOST_SUFFIXES = {".pyc", ".pyo"}
@@ -181,7 +181,25 @@ def inspect_path_hygiene(vault_path):
     return errors
 
 
-def inspect_managed_file_access(vault_path):
+def _is_numbered_snapshot(root, path):
+    """A sync copy is redundant only if every byte matches complete canonical records."""
+    store = root / "AI Memory/events.jsonl"
+    if (path.parent != store.parent or not re.fullmatch(r"events [0-9]+\.jsonl", path.name)
+            or path.is_symlink() or store.is_symlink() or not store.is_file()):
+        return False
+    try:
+        with store.open("rb") as source, path.open("rb") as copy:
+            last = b""
+            while block := copy.read(128 * 1024):
+                if block != source.read(len(block)):
+                    return False
+                last = block[-1:]
+            return bool(last) and (last == b"\n" or source.read(1) in (b"", b"\n"))
+    except OSError:
+        return False
+
+
+def inspect_managed_file_access(vault_path, warnings=None):
     errors = []
     managed_files = managed_file_paths(vault_path)
     for path in managed_files:
@@ -229,7 +247,13 @@ def inspect_managed_file_access(vault_path):
                 if not line.strip():
                     continue
                 try:
-                    json.loads(line)
+                    record = json.loads(line)
+                    if isinstance(record, dict) and {"event_id", "project", "module_changes", "recorded_at"} <= record.keys():
+                        if warnings is not None and _is_numbered_snapshot(vault_path, path):
+                            warnings.append(f"Redundant event snapshot matches canonical history: {relative_path}")
+                        else:
+                            errors.append(f"Additional event chronology: {relative_path}:{line_number}")
+                        break
                 except json.JSONDecodeError as error:
                     errors.append(f"Invalid JSONL managed file {relative_path}:{line_number}: {error.msg}")
     return managed_files, errors
@@ -511,16 +535,17 @@ def inspect_vault(vault_path):
         for legacy_name in ("History.md", "Activity Index.md", "instruction.md"):
             if (project_path / legacy_name).exists():
                 errors.append(f"{project_name}: legacy file remains: {legacy_name}")
-    protocol_fragments = {"AGENTS.md": ("AI Memory/events.jsonl", "AI Memory/ai_memory.py recall", "user-selected model", "Ending only", "--all-projects"), "CLAUDE.md": ("AGENTS",), "GEMINI.md": ("AGENTS",), "instruction.md": ("AGENTS",)}
-    for relative_path, fragments in protocol_fragments.items():
+    for relative_path in ("CLAUDE.md", "GEMINI.md", "instruction.md"):
         path = root / relative_path
         if not path.is_file():
-            errors.append(f"Missing required protocol file: {relative_path}")
             continue
-        text = path.read_text(encoding="utf-8")
-        for fragment in fragments:
-            if fragment.casefold() not in text.casefold():
-                errors.append(f"Missing protocol fragment in {relative_path}: {fragment}")
+        try:
+            text = _without_code(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError):
+            continue  # inspect_markdown_access reports unreadable entries.
+        links = [_split_wikilink(target)[0] for target in WIKILINK_PATTERN.findall(text)]
+        if not any(target in {"AGENTS", "AGENTS.md"} for target in links):
+            errors.append(f"Missing link to AGENTS.md in {relative_path}")
     for path in current_markdown_paths(root):
         relative_path = _relative(root, path)
         if relative_path in {"Memory Dashboard.md", "Recent Work.md", "Issues.md"} or historical_source_copy(root, path):
@@ -538,7 +563,7 @@ def inspect_vault(vault_path):
             if fragment.casefold() in text.casefold():
                 errors.append(f"Legacy chronology owner in {relative_path}: {fragment}")
     errors.extend(inspect_path_hygiene(root))
-    managed_files, file_errors = inspect_managed_file_access(root)
+    managed_files, file_errors = inspect_managed_file_access(root, warnings)
     errors.extend(file_errors)
     errors.extend(inspect_markdown_access(root))
     errors.extend(inspect_markdown_semantic_duplicates(root))

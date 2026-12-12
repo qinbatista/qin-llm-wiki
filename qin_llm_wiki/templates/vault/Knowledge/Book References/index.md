@@ -1,6 +1,6 @@
 # Book References
 
-This optional index maps stable topic triggers to bounded external reading. It stores no machine-specific library path. Resolve a local source at runtime, read only the cited range, label its freshness, and prefer current source and official runtime behavior when they conflict.
+For each source, note when to use it, the edition or date, the relevant pages and how current the advice is.
 
 - [[Knowledge/Book References/Programming and Software Engineering|Programming and Software Engineering]]
 - [[Knowledge/Book References/Unity and Game Development|Unity and Game Development]]

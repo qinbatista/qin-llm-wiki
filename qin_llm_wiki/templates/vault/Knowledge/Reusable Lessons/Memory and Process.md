@@ -1,9 +1,7 @@
 # Memory and Process
 
-Reusable lessons about source authority, memory ownership, durable lifecycle records, cleanup, and recovery belong here after verified classification.
+Reviewed patterns for memory and process.
 
 - [[Knowledge/Reusable Lessons/index|Reusable Lessons]]
 
 ## Curated lessons
-
-No reusable lesson has been promoted yet.

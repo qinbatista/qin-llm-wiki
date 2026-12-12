@@ -1,4 +1,5 @@
 import argparse
+import ast
 import errno
 import hashlib
 import json
@@ -18,13 +19,21 @@ from .hidden_process import hidden_process_options
 PACKAGE_ROOT = Path(__file__).resolve().parent
 TEMPLATE_ROOT = PACKAGE_ROOT / "templates" / "vault"
 MANAGED_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "instruction.md", "AI Memory/ai_memory.py", "AI Memory/auto_classify.py", "AI Memory/memory_lint.py", "AI Memory/hidden_process.py", "AI Memory/tests/test_ai_memory.py", "AI Memory/tests/test_auto_classify.py", "AI Memory/tests/test_memory_lint.py", "AI Memory/tests/test_hidden_process.py")
-PROJECT_GUIDANCE_FILES = ('.agents/skills/ai-index/SKILL.md', '.agents/skills/ai-index/memory-contract.md', '.agents/skills/ai-index/repository.md', '.agents/skills/ai-index/structure.md', '.agents/skills/ai-index/verification.md', '.agents/skills/ai-index/index.json')
-MANAGED_FILES = (*MANAGED_FILES, *PROJECT_GUIDANCE_FILES)
+# Match the v1.2 source after normalizing line endings and the rendered title.
+LEGACY_INDEX = ".agents/skills/ai-index"
+LEGACY_GUIDANCE = {
+    "SKILL.md": "aa10e13bf6fb0052ba5b1f0583ee51823229cae82e6ebd3eba38672dab805470",
+    "memory-contract.md": "8581d25ecc2cc6d389c02a8d8c1af136c7e5f6f10bee7d0c6c3a0855ccd8a090",
+    "repository.md": "9e699eb941c6cdcb9fbd4b5cc11231541552c22434f33c99d8aadf5fe5f51bbe",
+    "structure.md": "2ec3c5c44cd4287113ae3b15f04ccfb624e0c2612cb904a01f0ac27ca8f1775f",
+    "verification.md": "f85e96d5cf27e4708650cc333911bd27b7d2f4a38887a0d4366eab6c9d196204",
+    "index.json": "ba0654d09b51d330f892bea17f1352fb72d8ed6c6a92c96381a1f05255444bc5",
+}
 SEED_FILES = ("Start Here.md", "Projects/index.md", "Knowledge/index.md", "Knowledge/Project Learning.md", "Knowledge/Memory Retrieval.md", "Knowledge/Privacy and Safety.md", "Knowledge/Reusable Lessons/index.md", "Knowledge/Reusable Lessons/Candidates.md", "Knowledge/Reusable Lessons/Memory and Process.md", "Knowledge/Reusable Lessons/Code Architecture.md", "Knowledge/Reusable Lessons/Game Architecture.md", "Knowledge/Reusable Lessons/UI and Interaction.md", "Knowledge/Reusable Lessons/Technology Decisions.md", "Knowledge/Reusable Lessons/Verification.md", "Knowledge/Book References/index.md", "Knowledge/Book References/Programming and Software Engineering.md", "Knowledge/Book References/Unity and Game Development.md", "Knowledge/Book References/Computer Graphics and Shaders.md", "Preferences/index.md", "Preferences/AI Captured Preferences.md", "Skills/index.md")
 REQUIRED_ROOT_ENTRIES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "instruction.md", "Start Here.md", "Recent Work.md", "Issues.md", "Memory Dashboard.md", "AI Memory", "Projects", "Knowledge", "Preferences", "Skills")
 REQUIRED_RUNTIME_FILES = ("AI Memory/ai_memory.py", "AI Memory/auto_classify.py", "AI Memory/memory_lint.py", "AI Memory/hidden_process.py", "AI Memory/tests/test_ai_memory.py", "AI Memory/tests/test_auto_classify.py", "AI Memory/tests/test_memory_lint.py", "AI Memory/tests/test_hidden_process.py", "AI Memory/events.jsonl")
 REQUIRED_KNOWLEDGE_FILES = ("Knowledge/Reusable Lessons/index.md", "Knowledge/Reusable Lessons/Candidates.md", "Knowledge/Book References/index.md")
-FORBIDDEN_ENTRIES = ("_System", "raw", "Journal", "Archive", "History")
+FORBIDDEN_ENTRIES = ("_System", "raw", "Journal", "Archive", "History", "Activity")
 SKIPPED_SCAN_PARTS = {".git", ".venv", "__pycache__", ".pytest_cache", "Cache", "build", "dist"}
 TEXT_SUFFIXES = {".md", ".py", ".toml", ".txt", ".json", ".jsonl", ".yaml", ".yml", ".ini", ".cfg"}
 VERIFY_CACHE_RELATIVE = Path("Cache") / "temp-llm-wiki-architecture"
@@ -33,8 +42,6 @@ GENERATED_FILES = ("Recent Work.md", "Memory Dashboard.md", "Issues.md")
 SEED_REQUIRED_FRAGMENTS = {
     "Start Here.md": ("- [[Knowledge/Memory Retrieval|Memory Retrieval]]",),
     "Knowledge/index.md": ("- [[Knowledge/Reusable Lessons/index|Reusable Lessons]]", "- [[Knowledge/Book References/index|Book References]]", "- [[Knowledge/Memory Retrieval|Memory Retrieval]]"),
-    "Knowledge/Project Learning.md": ("Current lifecycle: recall only the exact project; skip absent memory; verify in the original task; Ending only summarizes and writes durable facts with the user-selected model and effort.",),
-    "Knowledge/Privacy and Safety.md": ("- Run production memory writes only for real outcomes. Put probes, fixtures, and failure simulations in an explicit disposable store and vault under the active project's `Cache/temp-<task>/` tree.", "- Treat malformed path components, bytecode, system metadata, empty canvases, placeholder events, and unreachable pages as integrity failures rather than hidden clutter."),
     "Knowledge/Reusable Lessons/index.md": ("- [[Knowledge/Reusable Lessons/Candidates|Candidate Queue]]",),
     "Preferences/index.md": ("- [[Preferences/AI Captured Preferences|AI Captured Preferences]]",),
 }
@@ -206,6 +213,27 @@ def repair_jsonl(vault_path, relative_path, expected_sha256):
             pending_path.unlink(missing_ok=True)
 
 
+def _legacy_guidance(vault_path, wiki_name):
+    retire = {}
+    links = []
+    for name, digest in LEGACY_GUIDANCE.items():
+        relative = f"{LEGACY_INDEX}/{name}"
+        path = vault_path / relative
+        if not path.is_file():
+            continue
+        original = path.read_bytes()
+        normalized = original.replace(b"\r\n", b"\n")
+        if name == "memory-contract.md":
+            heading = f"# {wiki_name} memory contract\n".encode()
+            if normalized.startswith(heading):
+                normalized = b"# {{WIKI_NAME}} memory contract\n" + normalized[len(heading):]
+        if _sha256_bytes(normalized) == digest:
+            retire[relative] = _sha256_bytes(original)
+        elif name.endswith(".md"):
+            links.append(f"[Local {name[:-3]}]({relative})")
+    return retire, links
+
+
 def _managed_drift(vault_path, template_texts):
     drift = []
     for relative_path in MANAGED_FILES:
@@ -240,6 +268,7 @@ def _seed_fragment_updates(vault_path):
 
 def _mutation_boundary_errors(vault_path):
     file_targets = {vault_path / relative_path for relative_path in (*MANAGED_FILES, *SEED_FILES, "AI Memory/events.jsonl", *GENERATED_FILES)}
+    file_targets.update(vault_path / LEGACY_INDEX / name for name in LEGACY_GUIDANCE)
     directory_targets = {vault_path, *(vault_path / relative_path for relative_path in MUTATION_DIRECTORIES)}
     for target_path in file_targets:
         current_path = target_path.parent
@@ -289,6 +318,9 @@ def _write_architecture(vault_path, wiki_name, force_managed):
         return {"status": "error", "vault": _display_path(vault_path), "written": [], "errors": boundary_errors, "message": "Vault mutation boundary preflight failed before any write."}
     try:
         template_texts = {relative_path: _template_text(relative_path, wiki_name) for relative_path in (*MANAGED_FILES, *SEED_FILES)}
+        retire, local_links = _legacy_guidance(vault_path, wiki_name)
+        if local_links:
+            template_texts["AGENTS.md"] += "\n" + " · ".join(local_links) + "\n"
         drift = _managed_drift(vault_path, template_texts)
         seed_fragment_updates = _seed_fragment_updates(vault_path)
         events_path = vault_path / "AI Memory" / "events.jsonl"
@@ -296,8 +328,8 @@ def _write_architecture(vault_path, wiki_name, force_managed):
             events_path.read_bytes()
     except (OSError, UnicodeError) as error:
         return {"status": "error", "vault": _display_path(vault_path), "written": [], "errors": [f"Vault mutation preflight could not read required input: {error}"], "message": "Vault mutation preflight failed before any write."}
-    if drift and not force_managed:
-        return {"status": "drift", "vault": _display_path(vault_path), "managed_files": drift, "message": "Managed files differ. Review the current and template digests before explicitly accepting replacement with --force-managed."}
+    if (drift or retire) and not force_managed:
+        return {"status": "drift", "vault": _display_path(vault_path), "managed_files": drift, "retired_guidance": retire, "message": "Managed files differ. Review the current and template digests before explicitly accepting replacement with --force-managed."}
     drift_files = {entry["file"] for entry in drift}
     managed_writes = [relative_path for relative_path in MANAGED_FILES if not (vault_path / relative_path).exists() or relative_path in drift_files]
     seed_writes = [relative_path for relative_path in SEED_FILES if not (vault_path / relative_path).exists()]
@@ -309,12 +341,12 @@ def _write_architecture(vault_path, wiki_name, force_managed):
     for relative_path in managed_writes:
         target_path = vault_path / relative_path
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_text(template_texts[relative_path], encoding="utf-8")
+        target_path.write_bytes(template_texts[relative_path].encode("utf-8"))
         written.append(relative_path)
     for relative_path in seed_writes:
         target_path = vault_path / relative_path
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_text(template_texts[relative_path], encoding="utf-8")
+        target_path.write_bytes(template_texts[relative_path].encode("utf-8"))
         written.append(relative_path)
     migrated_seed_fragments = {}
     for relative_path, update in seed_fragment_updates.items():
@@ -328,20 +360,38 @@ def _write_architecture(vault_path, wiki_name, force_managed):
     render = _run_json_command([sys.executable, "-B", str(runtime_path), "--store", str(events_path), "--vault", str(vault_path), "render"])
     if render["exit_code"] != 0 or not isinstance(render["payload"], dict) or render["payload"].get("status") != "written":
         return {"status": "error", "written": written, "message": render["stderr"] or render["stdout"] or "Generated view rendering failed."}
-    return {"status": "written", "vault": _display_path(vault_path), "written": written, "migrated_seed_fragments": migrated_seed_fragments, "preserved": ["AI Memory/events.jsonl", "Projects/", "Knowledge/", "Preferences/", "Skills/"], "render": render["payload"]}
+    for relative, digest in retire.items():
+        path = vault_path / relative
+        if path.is_symlink() or path.resolve() != vault_path.resolve() / relative or _file_sha256(path) != digest:
+            return {"status": "error", "written": written, "message": "Legacy guidance changed during update."}
+        path.unlink()
+    return {"status": "written", "vault": _display_path(vault_path), "retired_guidance": list(retire), "written": written, "migrated_seed_fragments": migrated_seed_fragments, "preserved": ["AI Memory/events.jsonl", "Projects/", "Knowledge/", "Preferences/", "Skills/"], "render": render["payload"]}
+
+
+def _runtime_functions(path):
+    """Inspect the installed API without importing the vault or relying on prose."""
+    try:
+        tree = ast.parse(path.read_bytes())
+    except (OSError, SyntaxError, ValueError):
+        return set()
+    return {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
 
 
 def _capability_signature(vault_path):
-    runtime_path = vault_path / "AI Memory" / "ai_memory.py"
-    lint_path = vault_path / "AI Memory" / "memory_lint.py"
-    contract_path = vault_path / "AGENTS.md"
-    runtime_text = runtime_path.read_text(encoding="utf-8") if runtime_path.is_file() else ""
-    lint_text = lint_path.read_text(encoding="utf-8") if lint_path.is_file() else ""
-    contract_text = contract_path.read_text(encoding="utf-8") if contract_path.is_file() else ""
-    focused_contract = vault_path / ".agents/skills/ai-index/memory-contract.md"
-    if focused_contract.is_file():
-        contract_text += "\n" + focused_contract.read_text(encoding="utf-8")
-    return {"single_event_store": "AI Memory/events.jsonl" in contract_text, "auto_classification": (vault_path / "AI Memory" / "auto_classify.py").is_file() and "auto_classify.py" in contract_text, "cross_session_project_results": "project_result_provenance" in runtime_text and "not retrieval barriers" in contract_text, "guarded_exact_id_removal": "remove-invalid" in runtime_text and "remove-invalid" in contract_text, "strict_utf8_and_reachability": "inspect_markdown_reachability" in lint_text and "Unreadable UTF-8" in lint_text, "ghost_and_malformed_path_guard": "Ghost artifact remains" in lint_text and "Malformed path component" in lint_text, "reusable_lessons": (vault_path / "Knowledge" / "Reusable Lessons" / "index.md").is_file(), "book_references": (vault_path / "Knowledge" / "Book References" / "index.md").is_file()}
+    memory = vault_path / "AI Memory"
+    runtime = _runtime_functions(memory / "ai_memory.py")
+    lint = _runtime_functions(memory / "memory_lint.py")
+    classifier = _runtime_functions(memory / "auto_classify.py")
+    return {
+        "single_event_store": (memory / "events.jsonl").is_file() and "inspect_event_store" in lint,
+        "auto_classification": {"sync_catalog", "recall"} <= classifier,
+        "cross_session_project_results": {"search_events", "_event_scope_relation"} <= runtime,
+        "guarded_exact_id_removal": {"remove_invalid_event", "redact_private_event"} <= runtime,
+        "strict_utf8_and_reachability": {"inspect_markdown_access", "inspect_markdown_reachability"} <= lint,
+        "ghost_and_malformed_path_guard": "inspect_path_hygiene" in lint,
+        "reusable_lessons": (vault_path / "Knowledge/Reusable Lessons/index.md").is_file(),
+        "book_references": (vault_path / "Knowledge/Book References/index.md").is_file(),
+    }
 
 
 def architecture_signature(vault_path):
@@ -367,15 +417,11 @@ def _basic_structure_errors(vault_path):
 
 
 def _prepare_disposable_directory(vault_path, name):
-    cache_root = (vault_path / VERIFY_CACHE_RELATIVE).resolve()
-    cache_root.mkdir(parents=True, exist_ok=True)
-    target_path = cache_root / name
-    if target_path.parent.resolve() != cache_root or target_path.is_symlink():
+    cache_root = vault_path.resolve() / VERIFY_CACHE_RELATIVE
+    if cache_root.resolve() != cache_root:
         raise ValueError("Disposable verification path escaped the vault Cache/temp-<task> boundary")
-    if target_path.exists():
-        shutil.rmtree(target_path)
-    target_path.mkdir(parents=True)
-    return target_path
+    cache_root.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(dir=cache_root, prefix=name + "-"))
 
 
 def _runtime_unit_tests(vault_path):
@@ -400,11 +446,30 @@ def _runtime_replay(vault_path):
     record_command = [sys.executable, "-B", str(runtime_path), "--store", str(store_path), "--vault", str(replay_vault), "record", "--project", "ArchitectureCheck", "--module", "memory.runtime", "--event-type", "verification", "--summary", "Verified disposable memory runtime", "--reason", "Exercise the record search render flow", "--result", "Focused replay checks pass", "--verification-status", "passed", "--file", "src/runtime.py", "--verification", "Disposable replay passed", "--task-name", "producer-check", "--session-id", "11111111-1111-4111-8111-111111111111"]
     record = _run_json_command(record_command)
     search_command = [sys.executable, "-B", str(runtime_path), "--store", str(store_path), "--vault", str(replay_vault), "search", "--project", "ArchitectureCheck", "--module", "memory.runtime", "--query", "disposable runtime", "--limit", "5", "--compact", "--task-name", "independent-check", "--session-id", "22222222-2222-4222-8222-222222222222"]
-    search = _run_json_command(search_command)
+    search = _run_json_command([*search_command, "--file", "src/runtime.py"])
+    different_file = _run_json_command([*search_command, "--file", "runtime.py"])
+    event_id = record["payload"].get("event_id", "") if isinstance(record["payload"], dict) else ""
+    before_removal = _file_sha256(store_path)
+    rejected = _run_json_command([sys.executable, "-B", str(runtime_path), "--store", str(store_path),
+                                  "remove-invalid", "--event-id", event_id])
     render = _run_json_command([sys.executable, "-B", str(runtime_path), "--store", str(store_path), "--vault", str(replay_vault), "render"])
     classify = _run_json_command([sys.executable, "-B", str(classifier_path), "sync", "--vault", str(replay_vault), "--events", str(store_path)])
     search_match = search["payload"].get("matches", [{}])[0] if isinstance(search["payload"], dict) and search["payload"].get("matches") else {}
-    checks = {"record": record["exit_code"] == 0 and isinstance(record["payload"], dict) and record["payload"].get("status") == "written", "cross_session_search": search["exit_code"] == 0 and search_match.get("scope_relation") == "project_result_provenance" and search_match.get("provenance_relation") == "unrelated_session", "render": render["exit_code"] == 0 and all((replay_vault / name).is_file() for name in ("Recent Work.md", "Memory Dashboard.md", "Issues.md")), "auto_classify": classify["exit_code"] == 0 and isinstance(classify["payload"], dict) and classify["payload"].get("status") == "written", "default_store_unchanged": _file_sha256(default_store_path) == default_store_before}
+    checks = {
+        "record": record["exit_code"] == 0 and bool(event_id) and record["payload"].get("status") == "written",
+        "cross_session_search": search["exit_code"] == 0 and search_match.get("scope_relation") == "project_result_provenance"
+                                and search_match.get("provenance_relation") == "unrelated_session",
+        "historical_only": search_match.get("context_role") == "historical_evidence"
+                           and search_match.get("eligible_current_context") is False,
+        "exact_file": search_match.get("event_id") == event_id and different_file["exit_code"] == 0
+                      and different_file["payload"] == {"status": "no-matches", "matches": []},
+        "protected_event": rejected["exit_code"] != 0 and bool(before_removal)
+                           and _file_sha256(store_path) == before_removal,
+        "render": render["exit_code"] == 0 and all((replay_vault / name).is_file() for name in GENERATED_FILES),
+        "auto_classify": classify["exit_code"] == 0 and isinstance(classify["payload"], dict)
+                         and classify["payload"].get("status") == "written",
+        "default_store_unchanged": _file_sha256(default_store_path) == default_store_before,
+    }
     output = {"status": "pass" if all(checks.values()) else "fail", "exit_code": 0 if all(checks.values()) else 1, "checks": checks, "errors": [name for name, passed in checks.items() if not passed]}
     shutil.rmtree(replay_root)
     return output
@@ -445,28 +510,63 @@ def verify_vault(vault_path, run_runtime=True):
 
 
 def _sensitive_patterns():
-    home_posix = re.compile(re.escape("/" + "Users/") + r"[^/\s]+/")
-    home_windows = re.compile(re.escape("C:" + "\\Users\\"), re.IGNORECASE)
-    credential_prefix = re.compile(r"(?:gh" + r"[opsu]_" + r"[A-Za-z0-9]{12,}|s" + r"k-" + r"[A-Za-z0-9_-]{12,}|AKIA" + r"[A-Z0-9]{12,})")
+    home_posix = re.compile(r"(?<![a-zA-Z0-9])/(?:Users|home)/[^/\s]+/")
+    home_windows = re.compile(r"[a-z]:[\\/]Users[\\/]", re.IGNORECASE)
+    credential_prefix = re.compile(r"(?<![a-zA-Z0-9_])(?:gh" + r"[opsu]_" + r"[A-Za-z0-9]{12,}|s" + r"k-" + r"[A-Za-z0-9_-]{12,}|AKIA" + r"[A-Z0-9]{12,})")
     private_key = re.compile("BEGIN " + "(?:RSA |OPENSSH |EC )?PRIVATE KEY")
     email_address = re.compile(r"(?<![\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![\w.-])")
     credential_url = re.compile(r"https?://[^\s/:]+:[^\s/@]+@", re.IGNORECASE)
     return (("posix-home-path", home_posix), ("windows-home-path", home_windows), ("credential-prefix", credential_prefix), ("private-key", private_key), ("email-address", email_address), ("credential-url", credential_url))
 
 
-def privacy_check(scan_path):
+def _git_bytes(root, *arguments):
+    return subprocess.run(["git", *arguments], cwd=root, capture_output=True, check=True,
+                          **hidden_process_options()).stdout
+
+
+def _tracked_sources(root):
+    # Check the actual index blobs, even if an unstaged edit masks a staged secret.
+    for record in _git_bytes(root, "ls-files", "--stage", "-z").split(b"\0"):
+        if not record:
+            continue
+        header, raw_path = record.split(b"\t", 1)
+        mode, oid, stage = header.decode("ascii").split()
+        name = os.fsdecode(raw_path)
+        path = Path(name)
+        if (mode not in {"100644", "100755"} or stage != "0"
+                or any(part in SKIPPED_SCAN_PARTS or part == ".obsidian" for part in path.parts)
+                or path.name in {"events.jsonl", "Memory.json", "cache_path.json", *GENERATED_FILES}):
+            yield name, None
+            continue
+        yield name, _git_bytes(root, "cat-file", "blob", oid)
+
+
+def _source_files(root):
+    paths = [root] if root.is_file() else root.rglob("*")
+    for path in paths:
+        relative = path.relative_to(root) if root.is_dir() else Path(path.name)
+        if any(part in SKIPPED_SCAN_PARTS for part in relative.parts):
+            continue
+        if path.suffix.lower() not in TEXT_SUFFIXES and path.name not in {"LICENSE", "MANIFEST.in"}:
+            continue
+        if path.is_file():
+            yield relative.as_posix(), None if path.is_symlink() else path.read_bytes()
+
+
+def privacy_check(scan_path, *, tracked=False):
     findings = []
-    candidate_paths = [scan_path] if scan_path.is_file() else sorted(path for path in scan_path.rglob("*") if path.is_file())
-    for candidate_path in candidate_paths:
-        relative_parts = candidate_path.relative_to(scan_path).parts if scan_path.is_dir() else (candidate_path.name,)
-        if any(part in SKIPPED_SCAN_PARTS for part in relative_parts):
-            continue
-        if candidate_path.suffix.lower() not in TEXT_SUFFIXES and candidate_path.name not in {"LICENSE", "MANIFEST.in"}:
-            continue
-        text = candidate_path.read_text(encoding="utf-8", errors="replace")
-        for pattern_name, pattern in _sensitive_patterns():
-            if pattern.search(text):
-                findings.append({"file": candidate_path.relative_to(scan_path).as_posix() if scan_path.is_dir() else candidate_path.name, "pattern": pattern_name})
+    patterns = _sensitive_patterns()
+    try:
+        for name, content in (_tracked_sources if tracked else _source_files)(scan_path):
+            if content is None:
+                findings.append({"file": name, "pattern": "non-publishable-path"})
+                continue
+            text = content.decode("utf-8", errors="replace")
+            for pattern_name, pattern in patterns:
+                if pattern.search(text):
+                    findings.append({"file": name, "pattern": pattern_name})
+    except (OSError, subprocess.CalledProcessError):
+        findings.append({"file": ".", "pattern": "source-scan-failed"})
     return {"status": "pass" if not findings else "fail", "path": _display_path(scan_path), "findings": findings}
 
 
@@ -495,6 +595,7 @@ def main():
     compare_parser.add_argument("--deep", action="store_true")
     privacy_parser = subparsers.add_parser("privacy-check")
     privacy_parser.add_argument("--path", type=Path, default=Path.cwd())
+    privacy_parser.add_argument("--tracked", action="store_true", help="Check Git index blobs and private vault paths")
     repair_parser = subparsers.add_parser("repair-jsonl", help="Insert missing newlines between complete objects in an auxiliary JSONL file.")
     repair_parser.add_argument("--vault", type=Path, required=True)
     repair_parser.add_argument("--path", required=True)
@@ -509,7 +610,7 @@ def main():
     elif arguments.command == "repair-jsonl":
         output = repair_jsonl(arguments.vault, arguments.path, arguments.expected_sha256)
     else:
-        output = privacy_check(arguments.path.expanduser().resolve())
+        output = privacy_check(arguments.path.expanduser().resolve(), tracked=arguments.tracked)
     print(json.dumps(output, ensure_ascii=False, indent=2 if getattr(arguments, "json", False) else None))
     raise SystemExit(0 if output["status"] in {"pass", "written", "unchanged"} else 1)
 

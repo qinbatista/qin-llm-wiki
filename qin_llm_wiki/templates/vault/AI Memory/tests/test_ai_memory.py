@@ -169,6 +169,46 @@ class AIMemoryTests(unittest.TestCase):
             MEMORY.search_events(events_path=self.store)
         self.assertEqual(MEMORY.search_events(events_path=self.store, all_projects=True)["matches"], [])
 
+    def test_file_search_is_exact_scoped_and_applied_before_limit(self):
+        path = "src/Render Item.py"
+
+        def record(project, module, summary, files):
+            return MEMORY.record_event(project, module, "feature", summary, "Review file ownership",
+                                       "Checked file boundaries", "passed", files=files, events_path=self.store)["event_id"]
+
+        first = record("One", "render", "Initial export", ["src/工具.py", path])
+        second = record("One", "menu", "Menu preview", [path])
+        other = record("Two", "render", "Different owner", [path])
+        mention = record("One", "render", "Mentions " + path, [path + ".bak", path.lower(), "Render Item.py"])
+        before = self.store.read_bytes()
+
+        def find(project="One", file=path, **filters):
+            result = MEMORY.search_events(project, file_path=file, events_path=self.store, **filters)
+            return [row["event_id"] for row in result["matches"]]
+
+        self.assertEqual(find(), [second, first])
+        self.assertEqual(find(file=r"src\Render Item.py", limit=1), [second])
+        self.assertEqual(find(file="src/工具.py"), [first])
+        self.assertEqual(find(module="render", query="initial export", event_id=first), [first])
+        self.assertEqual(find(module="menu", event_id=first), [])
+        self.assertEqual(find(query="initial preview"), [])
+        self.assertEqual(find(event_id=mention), [])
+        self.assertEqual(find(project="", all_projects=True), [other, second, first])
+        with self.assertRaises(ValueError):
+            find(project="")
+        for invalid in ("", "  ", "../file", r"src\..\file", "/root", "D:relative", r"D:\abs", "file:x"):
+            with self.subTest(path=invalid), self.assertRaises(ValueError):
+                find(file=invalid)
+        command = [sys.executable, "-B", str(SCRIPT_PATH), "--store", str(self.store), "search",
+                   "--project", "One", "--file", path, "--compact"]
+        result = subprocess.run(command, capture_output=True, check=True, **hidden_process_options())
+        rows = json.loads(result.stdout)["matches"]
+        self.assertEqual([row["event_id"] for row in rows], [second, first])
+        for row in rows:
+            self.assertEqual(row["context_role"], "historical_evidence")
+            self.assertIs(row["eligible_current_context"], False)
+        self.assertEqual(self.store.read_bytes(), before)
+
     def test_recall_is_project_scoped_and_bounded(self):
         for project in ("GameOne", "GameTwo"):
             MEMORY.add_project(project, self.case_root)
