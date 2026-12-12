@@ -78,11 +78,13 @@ def _projection_text(value, maximum=240):
     return text
 
 
-def _read_events(events_path):
+def _iter_events(events_path):
     path = Path(events_path)
-    if not path.is_file():
-        return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if path.is_file():
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                if line.strip():
+                    yield json.loads(line)
 
 
 def _event_text(event):
@@ -278,7 +280,7 @@ def sync_catalog(vault_root=VAULT_ROOT, events_path=EVENTS_PATH, apply=True, foc
     store_path.parent.mkdir(parents=True, exist_ok=True)
 
     def classify_current_store():
-        events = _read_events(store_path)
+        events = list(_iter_events(store_path))
         groups, blocked, unclassified, invalid_placeholders = _candidate_groups(events)
         classified_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
         active_groups = _promotion_groups(groups)
@@ -305,7 +307,8 @@ def sync_catalog(vault_root=VAULT_ROOT, events_path=EVENTS_PATH, apply=True, foc
 
 
 def recall(vault_root=VAULT_ROOT, events_path=EVENTS_PATH, query="", category="", limit=5, project=""):
-    events = [event for event in _read_events(events_path) if str(event.get("project", "")).casefold() in {project.strip().casefold(), "global preferences"}]
+    owners = {project.strip().casefold(), "global preferences"}
+    events = (event for event in _iter_events(events_path) if str(event.get("project", "")).casefold() in owners)
     groups, _, _, _ = _candidate_groups(events)
     promoted_groups = _promotion_groups(groups)
     terms = [term for term in re.findall(r"[\w.+-]+", query.lower()) if len(term) >= 2][:12]

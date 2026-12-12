@@ -39,6 +39,15 @@ class AutoClassifyTests(unittest.TestCase):
     def _record_architecture_event(self, project, recorded_at):
         return MEMORY.record_event(project, "architecture.ownership", "architecture", "Verified architecture schema ownership boundary", "The module contract has one source of truth", "The verified ownership boundary removes duplicate state", "passed", verification=["Focused architecture checks passed"], decisions=["Keep one canonical module owner"], files=["src/architecture.py"], recorded_at=recorded_at, events_path=self.store)
 
+    def test_scoped_lesson_recall_streams_only_the_selected_project_into_classification(self):
+        self._record_architecture_event("GameOne", "2026-08-01T10:00:00Z")
+        self._record_architecture_event("GameTwo", "2026-08-02T10:00:00Z")
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("bulk read")), \
+                mock.patch.object(CLASSIFIER, "_classify_event", wraps=CLASSIFIER._classify_event) as classify:
+            result = CLASSIFIER.recall(events_path=self.store, project="GameOne")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual([call.args[0]["project"] for call in classify.call_args_list], ["GameOne"])
+
     def test_empty_store_writes_semantic_candidate_queue_and_categories(self):
         output = CLASSIFIER.sync_catalog(self.case_root, self.store, apply=True)
         candidate_path = self.case_root / "Knowledge" / "Reusable Lessons" / "Candidates.md"

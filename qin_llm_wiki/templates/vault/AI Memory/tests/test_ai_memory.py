@@ -467,6 +467,60 @@ class AIMemoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             MEMORY.record_event("GameOne", "combat.damage", "bug-fix", "Damage calculation fixed", "Multiplier reordered", "Focused checks pass", "passed", files=["src/combat.py"], events_path=self.store)
 
+    def test_compact_preview_preserves_tail_selectors_and_full_evidence(self):
+        files = [f"src/component{n}.py" for n in range(14)]
+        evidence = [f"Check {n} " + "output " * 60 for n in range(5)]
+        saved = MEMORY.record_event(
+            "GameOne", "core", "verification", "Render checks passed", "Check output " * 40,
+            "Verified all components", "passed", files=files, verification=evidence,
+            module_change_values=[f"area{n}=Check component {n}" for n in range(9)], events_path=self.store,
+        )
+        before = self.store.read_bytes()
+        preview = MEMORY.search_events("GameOne", "AREA8", file_path=files[-1], compact=True, events_path=self.store)["matches"][0]
+        self.assertTrue(preview["details_truncated"])
+        self.assertEqual(preview["event_id"], saved["event_id"])
+        self.assertEqual(preview["files"], files[:7] + files[-1:])
+        self.assertIn("area8", preview["modules"])
+        self.assertLessEqual(len(preview["modules"]), 6)
+        self.assertLessEqual(len(preview["reason"]), 320)
+        self.assertEqual(len(preview["verification"]), 3)
+        self.assertTrue(all(len(item) <= 180 and item.endswith("…") for item in preview["verification"]))
+        self.assertFalse(preview["eligible_current_context"])
+        full = MEMORY.search_events("GameOne", event_id=preview["event_id"], events_path=self.store)["matches"][0]
+        self.assertEqual(full["files"], files)
+        self.assertEqual(full["verification"], [item.strip() for item in evidence])
+        self.assertEqual(full["reason"], ("Check output " * 40).strip())
+        self.assertEqual(self.store.read_bytes(), before)
+
+    def test_explicit_invalid_identifier_never_broadens_or_truncates_search(self):
+        for value in ("", " ", "id\nsecond", "x" * 161, "a/b"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "event-id"):
+                MEMORY.search_events("GameOne", event_id=value, events_path=self.store)
+
+    def test_scoped_history_streams_and_preserves_recent_ties(self):
+        original, _ = self._working_line_pair()
+        events = [{**original, "event_id": f"event-{n}", "summary": f"Render\u2028frame {n}"} for n in range(40)]
+        events.append({**original, "event_id": "foreign", "project": "GameTwo"})
+        MEMORY._write_events(events, self.store)
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("bulk read")):
+            self.assertEqual(MEMORY.memory_status(self.store)["events"], 41)
+            recent = MEMORY.search_events("GameOne", limit=3, compact=True, events_path=self.store)["matches"]
+            history = MEMORY.recall_project("GameOne", query="frame", vault_root=self.case_root, events_path=self.store, include_history=True)
+        self.assertEqual([item["event_id"] for item in recent], ["event-39", "event-38", "event-37"])
+        self.assertFalse(recent[0]["details_truncated"])
+        self.assertEqual(history["status"], "ok")
+        self.assertTrue(all(item["project"] == "GameOne" for item in history["matches"]))
+
+    def test_file_and_module_filters_cannot_revive_an_old_issue(self):
+        options = dict(project="GameOne", issue_id="frame-1", event_type="bug-fix", reason="Frame boundary", events_path=self.store)
+        MEMORY.record_event(**options, module="old", summary="Frame regression", result="Reproduced mismatch",
+                            files=["src/old.py"], verification_status="failed")
+        MEMORY.record_event(**options, module="new", summary="Frame repaired", result="Rendering verified",
+                            files=["src/new.py"], verification_status="passed", issue_status="RESOLVED")
+        filters = dict(project="GameOne", module="old", file_path="src/old.py", events_path=self.store)
+        self.assertEqual(MEMORY.search_events(**filters, issue_status="ACTIVE")["matches"], [])
+        self.assertFalse(MEMORY.search_events(**filters, compact=True)["matches"][0]["issue_is_current"])
+
     def test_compact_search_keeps_bounded_cause_evidence_and_limits_without_session_labels(self):
         MEMORY.record_event("GameOne", "combat.damage", "verification", "Verified critical damage", "Rounding order changed", "Focused checks pass", "passed", files=["src/combat.py"], verification=["Observed corrected output"], decisions=["Keep the user's expected rounding order"], risks=[f"Pending acceptance boundary {number}" for number in range(4)], recorded_at="2026-08-01T10:00:00Z", events_path=self.store, task_name="critical damage", session_id="11111111-1111-4111-8111-111111111111")
         compact = MEMORY.search_events("GameOne", "combat.damage", "critical", compact=True, events_path=self.store, task_name="another task", session_id="22222222-2222-4222-8222-222222222222")

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import hashlib
 import json
 import re
 import unicodedata
@@ -87,12 +88,17 @@ def resolve_wikilink_path(vault_path, source_path, target):
     raw_path = Path(target_path)
     if raw_path.is_absolute() or ".." in raw_path.parts:
         return None
-    candidates = [vault_path / raw_path, source_path.parent / raw_path]
-    candidates.extend([vault_path / f"{target_path}.md", source_path.parent / f"{target_path}.md"])
-    if not target_path.lower().endswith(".md") and len(raw_path.parts) == 1:
-        candidates.extend(sorted(vault_path.rglob(f"{raw_path.name}.md")))
+
+    def candidates():
+        yield vault_path / raw_path
+        yield source_path.parent / raw_path
+        yield vault_path / f"{target_path}.md"
+        yield source_path.parent / f"{target_path}.md"
+        if not target_path.lower().endswith(".md") and len(raw_path.parts) == 1:
+            yield from sorted(vault_path.rglob(f"{raw_path.name}.md"))
+
     seen = set()
-    for candidate in candidates:
+    for candidate in candidates():
         try:
             resolved = candidate.resolve()
         except (OSError, RuntimeError):
@@ -199,6 +205,34 @@ def _is_numbered_snapshot(root, path):
         return False
 
 
+def _inspect_jsonl_file(vault_path, path, relative_path, warnings):
+    errors = []
+    blank = True
+    check_records = relative_path != "AI Memory/events.jsonl"
+    with path.open(encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            blank = False
+            if not check_records:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as error:
+                errors.append(f"Invalid JSONL managed file {relative_path}:{line_number}: {error.msg}")
+                continue
+            if isinstance(record, dict) and {"event_id", "project", "module_changes", "recorded_at"} <= record.keys():
+                if warnings is not None and _is_numbered_snapshot(vault_path, path):
+                    warnings.append(f"Redundant event snapshot matches canonical history: {relative_path}")
+                else:
+                    errors.append(f"Additional event chronology: {relative_path}:{line_number}")
+                # Still validate the rest of the file as UTF-8.
+                check_records = False
+    if blank:
+        errors.append(f"Blank managed file: {relative_path}")
+    return errors
+
+
 def inspect_managed_file_access(vault_path, warnings=None):
     errors = []
     managed_files = managed_file_paths(vault_path)
@@ -224,6 +258,9 @@ def inspect_managed_file_access(vault_path, warnings=None):
                 errors.append(f"Unreadable managed file {relative_path}: {error}")
             continue
         try:
+            if path.suffix.lower() == ".jsonl":
+                errors.extend(_inspect_jsonl_file(vault_path, path, relative_path, warnings))
+                continue
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as error:
             errors.append(f"Unreadable UTF-8 managed file {relative_path}: {error}")
@@ -242,20 +279,6 @@ def inspect_managed_file_access(vault_path, warnings=None):
             else:
                 if path.suffix.lower() == ".canvas" and payload in ({}, []):
                     errors.append(f"Empty canvas payload: {relative_path}")
-        elif path.suffix.lower() == ".jsonl" and relative_path != "AI Memory/events.jsonl":
-            for line_number, line in enumerate(text.splitlines(), 1):
-                if not line.strip():
-                    continue
-                try:
-                    record = json.loads(line)
-                    if isinstance(record, dict) and {"event_id", "project", "module_changes", "recorded_at"} <= record.keys():
-                        if warnings is not None and _is_numbered_snapshot(vault_path, path):
-                            warnings.append(f"Redundant event snapshot matches canonical history: {relative_path}")
-                        else:
-                            errors.append(f"Additional event chronology: {relative_path}:{line_number}")
-                        break
-                except json.JSONDecodeError as error:
-                    errors.append(f"Invalid JSONL managed file {relative_path}:{line_number}: {error.msg}")
     return managed_files, errors
 
 
@@ -372,17 +395,21 @@ def _normalize_working_line(value):
     return parsed if isinstance(parsed, dict) else value
 
 
-def inspect_event_store(events_path):
+def inspect_event_store(events_path, *, index_only=False):
+    if not events_path.exists():
+        return [], ["Missing AI event store: AI Memory/events.jsonl"]
+    try:
+        with events_path.open(encoding="utf-8") as stream:
+            return _inspect_event_lines(stream, index_only)
+    except (OSError, UnicodeError) as error:
+        return [], [f"Unreadable AI event store: {error}"]
+
+
+def _inspect_event_lines(lines, index_only):
     errors = []
     events = []
-    if not events_path.exists():
-        return events, ["Missing AI event store: AI Memory/events.jsonl"]
-    try:
-        lines = events_path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError) as error:
-        return events, [f"Unreadable AI event store: {error}"]
     event_ids = []
-    semantic_payloads = []
+    semantic_groups = {}
     issue_groups = {}
     for line_number, line in enumerate(lines, start=1):
         if not line.strip():
@@ -438,20 +465,27 @@ def inspect_event_store(events_path):
             errors.append(f"AI event line {line_number}: private or secret-like content is forbidden")
         semantic_payload["project"] = str(semantic_payload.get("project") or "").strip().casefold()
         semantic_payload["working_line"] = _normalize_working_line(semantic_payload.get("working_line"))
-        semantic_payloads.append(json.dumps(semantic_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
-        event_ids.append(str(event.get("event_id", "")).lower())
+        encoded = json.dumps(semantic_payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(encoded.encode("ascii")).digest()
+        identifier = str(event.get("event_id", ""))
+        semantic_groups.setdefault(digest, []).append(identifier)
+        event_ids.append(identifier.lower())
         if event.get("issue_id"):
             issue_key = (str(event.get("project") or "").strip().casefold(), str(event.get("issue_id")))
-            issue_groups.setdefault(issue_key, []).append(event)
-        events.append(event)
+            revision = {key: event.get(key) for key in ("event_id", "supersedes")}
+            issue_groups.setdefault(issue_key, []).append(revision)
+        if index_only:
+            # The vault-wide audit only needs provenance and module counts after validation.
+            changes = [{"module": item.get("module")} for item in module_changes if isinstance(item, dict)] if isinstance(module_changes, list) else []
+            events.append({"event_id": identifier, "project": event.get("project"), "module_changes": changes})
+        else:
+            events.append(event)
     duplicate_ids = [event_id for event_id, count in Counter(event_ids).items() if event_id and count > 1]
     if duplicate_ids:
         errors.append(f"Duplicate AI event IDs: {', '.join(sorted(duplicate_ids)[:10])}")
-    for payload, count in Counter(semantic_payloads).items():
-        if count <= 1:
-            continue
-        duplicate_events = [event.get("event_id", "") for event, candidate in zip(events, semantic_payloads) if candidate == payload]
-        errors.append(f"Semantic duplicate AI events: {', '.join(duplicate_events)}")
+    for duplicate_events in semantic_groups.values():
+        if len(duplicate_events) > 1:
+            errors.append(f"Semantic duplicate AI events: {', '.join(duplicate_events)}")
     for (project, issue_id), revisions in issue_groups.items():
         if len(revisions) < 2:
             continue
@@ -582,7 +616,7 @@ def inspect_vault(vault_path):
         path = root / relative_path
         if path.exists() and marker not in path.read_text(encoding="utf-8"):
             errors.append(f"Generated view is invalid: {relative_path}")
-    events, event_errors = inspect_event_store(root / "AI Memory" / "events.jsonl")
+    events, event_errors = inspect_event_store(root / "AI Memory" / "events.jsonl", index_only=True)
     errors.extend(event_errors)
     errors.extend(inspect_current_indexes(root, events))
     candidates_path = root / "Knowledge" / "Reusable Lessons" / "Candidates.md"

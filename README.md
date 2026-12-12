@@ -21,7 +21,7 @@ python3 -B "MyWiki/AI Memory/ai_memory.py" recall --project GameOne --query "cri
 python3 -B "MyWiki/AI Memory/ai_memory.py" search --project GameOne --file src/damage.py --compact
 ```
 
-Use the installed Project Memory reader for a project with `Memory.json`. Generic recall searches unverified prose. Search returns dated history. Select one event with `--event-id` or an exact touched path with `--file`.
+Use the installed Project Memory reader for a project with `Memory.json`. Generic recall searches unverified prose. Search returns dated history. Filter by exact path with `--file`. When `details_truncated` is true, search with `--event-id ID` and omit `--compact` to read the full evidence.
 
 ## Save an outcome
 

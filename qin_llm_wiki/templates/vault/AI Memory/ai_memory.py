@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import hashlib
+import heapq
 import importlib.util
 import json
 import os
@@ -290,11 +291,17 @@ def _semantic_event_payload(event):
     return payload
 
 
-def _read_events(events_path=EVENTS_PATH):
+def _iter_events(events_path):
     path = Path(events_path)
-    if not path.exists():
-        return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if path.exists():
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                if line.strip():
+                    yield json.loads(line)
+
+
+def _read_events(events_path=EVENTS_PATH):
+    return list(_iter_events(events_path))
 
 
 def _write_events(events, events_path=EVENTS_PATH):
@@ -754,10 +761,46 @@ def redact_private_event(event_id, events_path=EVENTS_PATH):
     return output
 
 
-def _compact_event(event):
-    modules = [change.get("module", "") for change in event.get("module_changes", []) if change.get("module")]
-    details = {field: event.get(field, [])[:3] for field in ("verification", "decisions", "risks")}
-    return {"event_id": event.get("event_id", ""), "last_seen": event.get("last_seen", ""), "project": event.get("project", ""), "modules": modules, "event_type": event.get("event_type", ""), "summary": event.get("summary", ""), "reason": event.get("reason", ""), "result": event.get("result", ""), "verification_status": event.get("verification_status", ""), "issue_id": event.get("issue_id", ""), "issue_status": event.get("issue_status", ""), "attempt_count": event.get("attempt_count", 1), "supersedes": event.get("supersedes", ""), "files": event.get("files", []), "memory_candidates": event.get("memory_candidates", []), **details, "details_truncated": any(len(event.get(field, [])) > 3 for field in details), "scope_relation": event.get("scope_relation", "project_result_provenance"), "provenance_relation": event.get("provenance_relation", "unscoped_query")}
+def _compact_event(event, *, module="", file_path=None):
+    """Preview evidence while preserving exact selectors for full retrieval."""
+    omitted = False
+
+    def excerpt(text, limit):
+        nonlocal omitted
+        if len(text) <= limit:
+            return text
+        omitted = True
+        return text[:limit - 1] + "…"
+
+    def preview(items, count, selected=None):
+        nonlocal omitted
+        if len(items) <= count:
+            return items
+        omitted = True
+        if selected is not None and selected not in items[:count] and selected in items:
+            return [*items[:count - 1], selected]
+        return items[:count]
+
+    modules = [item["module"] for item in event.get("module_changes", []) if item.get("module")]
+    selected_module = next((name for name in modules if name.lower() == module.strip().lower()), None)
+    result = {key: event.get(key, "") for key in (
+        "event_id", "last_seen", "project", "event_type", "verification_status", "issue_id",
+        "issue_status", "supersedes",
+    )}
+    result.update(
+        attempt_count=event.get("attempt_count", 1),
+        scope_relation=event.get("scope_relation", "project_result_provenance"),
+        provenance_relation=event.get("provenance_relation", "unscoped_query"),
+        modules=preview(modules, 6, selected_module),
+        files=preview(event.get("files", []), 8, file_path),
+        memory_candidates=preview(event.get("memory_candidates", []), 3),
+    )
+    for field in ("summary", "reason", "result"):
+        result[field] = excerpt(event.get(field, ""), 320)
+    for field in ("verification", "decisions", "risks"):
+        result[field] = [excerpt(text, 180) for text in preview(event.get(field, []), 3)]
+    result["details_truncated"] = omitted
+    return result
 
 
 def _event_searchable_text(event):
@@ -768,50 +811,72 @@ def _event_searchable_text(event):
     return " ".join([event.get("project", ""), event.get("summary", ""), event.get("reason", ""), event.get("result", ""), event.get("event_type", ""), event.get("bug_class", ""), event.get("issue_id", ""), *modules, *module_summaries, *event.get("files", []), *event.get("decisions", []), *event.get("risks", []), *candidate_text])
 
 
-def search_events(project="", module="", query="", issue_status="", limit=5, compact=False, events_path=EVENTS_PATH, task_name="", session_id="", session_key="", task_scope_key="", task_group="", task_group_key="", all_projects=False, event_id="", *, file_path=None):
+def search_events(project="", module="", query="", issue_status="", limit=5, compact=False, events_path=EVENTS_PATH, task_name="", session_id="", session_key="", task_scope_key="", task_group="", task_group_key="", all_projects=False, event_id=None, *, file_path=None):
     terms = [term for term in re.findall(r"[\w.+-]+", query.lower()) if len(term) >= 2][:12]
     normalized_project = project.strip()
-    selected_event = _single_line(event_id, "event-id", max_length=160) if event_id else ""
+    if event_id is not None and not EVENT_ID_PATTERN.fullmatch(event_id):
+        raise ValueError("event-id must be a complete event identifier")
     if not normalized_project and not all_projects:
         raise ValueError("A project is required; use --all-projects only for an explicit memory audit")
     selected_files = _normalize_files([file_path]) if file_path is not None else []
     if file_path is not None and not selected_files:
         raise ValueError("file must be a nonempty project-relative path")
     scope = _scope_context(normalized_project, module or "project-wide", task_name, session_id, session_key, task_scope_key, task_group, task_group_key)
+    owner = normalized_project.lower()
+    selected_file = selected_files[0] if selected_files else None
+    selected_module = module.strip().lower()
+    selected_status = issue_status.strip().upper()
+    size = max(1, min(limit, 25))
+    ranked = []
+    issues = []
+
+    def consider(position, event):
+        if event_id is not None and event.get("event_id") != event_id:
+            return
+        if selected_file and (not isinstance(event.get("files"), list) or selected_file not in event["files"]):
+            return
+        if module and not any(change.get("module", "").lower() == selected_module
+                              for change in event.get("module_changes", [])):
+            return
+        if terms:
+            searchable = _event_searchable_text(event).lower()
+            if not all(term in searchable for term in terms):
+                return
+        candidate = (event.get("last_seen") or event.get("recorded_at") or "", position, event)
+        if len(ranked) < size:
+            heapq.heappush(ranked, candidate)
+        else:
+            heapq.heappushpop(ranked, candidate)
+
+    for position, event in enumerate(_iter_events(events_path)):
+        if owner and event.get("project", "").lower() != owner:
+            continue
+        if event.get("issue_id"):
+            # Resolve revisions across all files and modules before applying filters.
+            issues.append((position, event))
+        elif not issue_status:
+            consider(position, event)
+    current_issue_ids = {item.get("event_id") for item in _latest_issue_events(event for _, event in issues)}
+    for position, event in issues:
+        if issue_status and (event.get("event_id") not in current_issue_ids
+                             or event.get("issue_status", "").upper() != selected_status):
+            continue
+        consider(position, event)
+
     matches = []
-    events = _read_events(events_path)
-    current_issue_ids = {event.get("event_id") for event in _latest_issue_events(events)}
-    ordered_events = [event for position, event in sorted(enumerate(events), key=lambda item: (item[1].get("last_seen") or item[1].get("recorded_at") or "", item[0]), reverse=True)]
-    for event in ordered_events:
-        if selected_files and (not isinstance(event.get("files"), list) or selected_files[0] not in event["files"]):
-            continue
-        if selected_event and event.get("event_id") != selected_event:
-            continue
-        if normalized_project and event.get("project", "").lower() != normalized_project.lower():
-            continue
-        module_changes = event.get("module_changes", [])
-        modules = [change.get("module", "") for change in module_changes]
-        if module and module.strip().lower() not in [value.lower() for value in modules]:
-            continue
-        if issue_status and (event.get("event_id") not in current_issue_ids or event.get("issue_status", "").upper() != issue_status.strip().upper()):
-            continue
-        searchable = _event_searchable_text(event).lower()
-        if terms and not all(term in searchable for term in terms):
-            continue
+    for _, _, event in sorted(ranked, reverse=True):
         matched_event = dict(event)
         for field_name in ("session_id", "task_name", "task_group"):
             matched_event.pop(field_name, None)
         matched_event["scope_relation"] = "project_result_provenance"
         matched_event["provenance_relation"] = _event_scope_relation(event, scope)
         if compact:
-            matched_event = _compact_event(matched_event)
+            matched_event = _compact_event(matched_event, module=module, file_path=selected_file)
         matched_event["context_role"] = "historical_evidence"
         matched_event["eligible_current_context"] = False
         if event.get("issue_id"):
             matched_event["issue_is_current"] = event.get("event_id") in current_issue_ids
         matches.append(matched_event)
-        if len(matches) >= max(1, min(limit, 25)):
-            break
     return {"status": "ok" if matches else "no-matches", "matches": matches}
 
 
@@ -923,7 +988,8 @@ def recall_project(project, module="", query="", limit=5, vault_root=VAULT_ROOT,
         store = Path(events_path) if events_path is not None else root / "AI Memory" / "events.jsonl"
         if store.is_symlink():
             raise ValueError("Project recall does not follow symlinked memory owners")
-        events = [event for event in _read_events(store) if event.get("project", "").casefold() == project.casefold()]
+        owner = project.casefold()
+        events = [event for event in _iter_events(store) if event.get("project", "").casefold() == owner]
         if store.is_file():
             evidence["sources"].append("event-store" if events_path is not None else "AI Memory/events.jsonl")
     superseded = {event.get("supersedes") for event in events if event.get("supersedes") and event.get("supersedes") != event.get("event_id")}
@@ -932,8 +998,7 @@ def recall_project(project, module="", query="", limit=5, vault_root=VAULT_ROOT,
     for event in events:
         if event.get("event_id") in superseded and not event.get("issue_id"):
             continue
-        searchable = _event_searchable_text(event)
-        query_score, query_matches = _recall_score(searchable, query_terms)
+        query_score, query_matches = _recall_score(_event_searchable_text(event), query_terms) if query_terms else (0, [])
         module_score, module_matches = _recall_score(" ".join(change.get("module", "") for change in event.get("module_changes", [])), module_terms)
         score = query_score * 4 + module_score
         if (query_score if query_terms else module_score) or unfiltered:
@@ -941,7 +1006,7 @@ def recall_project(project, module="", query="", limit=5, vault_root=VAULT_ROOT,
     matches = []
     for has_query_match, score, timestamp, event_id, event, matched_terms in sorted(ranked_events, key=lambda item: item[:4], reverse=True)[:event_limit]:
         issue_state = {"issue_is_current": event_id in current_issue_ids} if event.get("issue_id") else {}
-        matches.append({**_compact_event(event), **issue_state, "context_role": "historical_evidence", "eligible_current_context": False, "matched_terms": matched_terms, "relevance_score": score})
+        matches.append({**_compact_event(event, module=module), **issue_state, "context_role": "historical_evidence", "eligible_current_context": False, "matched_terms": matched_terms, "relevance_score": score})
     evidence["matched_terms"] = sorted({term for item in sections + matches for term in item["matched_terms"]})
     evidence["unmatched_terms"] = sorted(set(query_terms) - set(evidence["matched_terms"]))
     evidence["returned"] = {"sections": len(sections), "events": len(matches)}
@@ -968,7 +1033,7 @@ def normalize_working_lines(events_path=EVENTS_PATH, apply=False, expected_sha25
         digest = hashlib.sha256(raw).hexdigest()
         if expected and digest != expected:
             raise ValueError("event store changed: expected-sha256 does not match")
-        events = [json.loads(line, object_pairs_hook=_unique_json_object) for line in raw.decode("utf-8").splitlines() if line.strip()]
+        events = [json.loads(line, object_pairs_hook=_unique_json_object) for line in raw.decode("utf-8").split("\n") if line.strip()]
         identifiers = set()
         timestamps = {}
         for event in events:
@@ -1195,11 +1260,15 @@ def render_views(events_path=EVENTS_PATH, recent_work_path=RECENT_WORK_PATH, das
 
 
 def memory_status(events_path=EVENTS_PATH):
-    events = _read_events(events_path)
-    event_ids = [event.get("event_id") for event in events]
-    projects = {event.get("project") for event in events}
-    modules = {change.get("module") for event in events for change in event.get("module_changes", []) if change.get("module")}
-    return {"status": "ready", "schema_version": SCHEMA_VERSION, "events": len(events), "projects": len(projects), "modules": len(modules), "duplicate_event_ids": len(event_ids) - len(set(event_ids)), "store": Path(events_path).name}
+    event_ids, projects, modules = set(), set(), set()
+    count = 0
+    for event in _iter_events(events_path):
+        count += 1
+        event_ids.add(event.get("event_id"))
+        projects.add(event.get("project"))
+        modules.update(change["module"] for change in event.get("module_changes", []) if change.get("module"))
+    return {"status": "ready", "schema_version": SCHEMA_VERSION, "events": count, "projects": len(projects),
+            "modules": len(modules), "duplicate_event_ids": count - len(event_ids), "store": Path(events_path).name}
 
 
 def main():
@@ -1263,11 +1332,11 @@ def main():
     search_parser.add_argument("--all-projects", action="store_true", help="Explicit cross-project memory audit only")
     search_parser.add_argument("--module", default="")
     search_parser.add_argument("--query", default="")
-    search_parser.add_argument("--event-id", default="", help="Exact historical event identity within the selected project")
+    search_parser.add_argument("--event-id", help="Exact historical event identity within the selected project")
     search_parser.add_argument("--file", dest="file_path", help="Exact project-relative path in the event's files")
     search_parser.add_argument("--issue-status", choices=ISSUE_STATUSES, default="")
     search_parser.add_argument("--limit", type=int, default=5)
-    search_parser.add_argument("--compact", action="store_true")
+    search_parser.add_argument("--compact", action="store_true", help="Preview evidence. Retrieve truncated details by event ID without --compact.")
     search_parser.add_argument("--task-name", default=os.environ.get("LLM_WIKI_TASK_NAME", ""))
     search_parser.add_argument("--task-group", default=os.environ.get("LLM_WIKI_TASK_GROUP", ""))
     search_parser.add_argument("--session-id", default=os.environ.get("LLM_WIKI_SESSION_ID", ""))

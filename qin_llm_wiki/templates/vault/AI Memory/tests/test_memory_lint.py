@@ -4,6 +4,7 @@ import os
 import shutil
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 MEMORY_ROOT = Path(__file__).parents[1]
@@ -71,6 +72,24 @@ class MemoryLintTests(unittest.TestCase):
     def _write_events(self, events):
         text = "".join(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n" for event in events)
         (self.case_root / "AI Memory" / "events.jsonl").write_text(text, encoding="utf-8")
+
+    def test_line_separator_inside_json_string_is_not_a_record_boundary(self):
+        event = {**self._valid_event(), "summary": "Rendering\u2028verified"}
+        self._write_events([event])
+        self._write_fixture_file("Projects/measurements.jsonl", '{"text":"one\u2028line"}\n')
+        store = self.case_root / "AI Memory/events.jsonl"
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("bulk read")):
+            self.assertEqual(LINT.inspect_event_store(store), ([event], []))
+        audit = LINT.inspect_vault(self.case_root)
+        self.assertEqual(audit["errors"], [])
+        self.assertEqual(audit["ai_memory"], {"events": 1, "projects": 1, "modules": 1})
+
+    def test_direct_links_skip_recursive_search_and_fallback_still_finds_nested_pages(self):
+        source = self.case_root / "AGENTS.md"
+        with mock.patch.object(Path, "rglob", side_effect=AssertionError("unnecessary tree walk")):
+            self.assertEqual(LINT.resolve_wikilink_path(self.case_root, source, "Start Here"), self.case_root / "Start Here.md")
+        self._write_fixture_file("Knowledge/Topic.md", "# Topic\n\nReusable rule.\n")
+        self.assertEqual(LINT.resolve_wikilink_path(self.case_root, source, "Topic"), self.case_root / "Knowledge/Topic.md")
 
     def test_empty_event_store_is_valid(self):
         (self.case_root / "AI Memory" / "events.jsonl").write_text("", encoding="utf-8")
