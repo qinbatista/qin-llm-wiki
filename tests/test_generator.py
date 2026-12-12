@@ -163,6 +163,11 @@ class WikiGeneratorTests(unittest.TestCase):
         history = self.vault_path / "events.jsonl"
         history.write_bytes(b"")
         git("add", "guide.md", "events.jsonl")
+        if os.name == "nt":
+            # Git marks loose objects read-only. Release only this fixture's objects.
+            for obj in (self.vault_path / ".git/objects").rglob("*"):
+                if obj.is_file():
+                    obj.chmod(0o600)
         page.write_text("Unstaged replacement", encoding="utf-8")
         result = privacy_check(self.vault_path, tracked=True)
         self.assertEqual({item["pattern"] for item in result["findings"]}, {"posix-home-path", "non-publishable-path"})
@@ -342,6 +347,11 @@ class WikiGeneratorTests(unittest.TestCase):
     def test_strict_lint_rejects_malformed_cache_path_even_though_cache_content_is_disposable(self):
         _write_architecture(self.vault_path, "Example Wiki", False)
         malformed_path = self.vault_path / "Cache" / "tests" / "memory-only|Cache" / "evidence.json"
+        if os.name == "nt":
+            with self.assertRaises(OSError) as rejected:
+                malformed_path.parent.mkdir(parents=True)
+            self.assertEqual(rejected.exception.winerror, 123)
+            return
         malformed_path.parent.mkdir(parents=True)
         malformed_path.write_text("{}\n", encoding="utf-8")
         audit = verify_vault(self.vault_path, run_runtime=False)

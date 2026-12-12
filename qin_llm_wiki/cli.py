@@ -511,7 +511,7 @@ def verify_vault(vault_path, run_runtime=True):
 
 def _sensitive_patterns():
     home_posix = re.compile(r"(?<![a-zA-Z0-9])/(?:Users|home)/[^/\s]+/")
-    home_windows = re.compile(r"[a-z]:[\\/]Users[\\/]", re.IGNORECASE)
+    home_windows = re.compile(r"(?<![a-z0-9])(?:[a-z]:[\\/]|\\)Users[\\/]", re.IGNORECASE)
     credential_prefix = re.compile(r"(?<![a-zA-Z0-9_])(?:gh" + r"[opsu]_" + r"[A-Za-z0-9]{12,}|s" + r"k-" + r"[A-Za-z0-9_-]{12,}|AKIA" + r"[A-Z0-9]{12,})")
     private_key = re.compile("BEGIN " + "(?:RSA |OPENSSH |EC )?PRIVATE KEY")
     email_address = re.compile(r"(?<![\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![\w.-])")
@@ -611,7 +611,7 @@ def main():
         output = repair_jsonl(arguments.vault, arguments.path, arguments.expected_sha256)
     else:
         output = privacy_check(arguments.path.expanduser().resolve(), tracked=arguments.tracked)
-    print(json.dumps(output, ensure_ascii=False, indent=2 if getattr(arguments, "json", False) else None))
+    print(json.dumps(output, indent=2 if getattr(arguments, "json", False) else None))
     raise SystemExit(0 if output["status"] in {"pass", "written", "unchanged"} else 1)
 
 

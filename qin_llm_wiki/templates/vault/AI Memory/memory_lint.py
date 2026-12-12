@@ -37,7 +37,7 @@ FENCED_CODE_PATTERN = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
 INLINE_CODE_PATTERN = re.compile(r"`[^`\n]*`")
 SEMANTIC_EVENT_FIELDS = ("project", "working_line", "record_kind", "event_type", "summary", "reason", "result", "verification_status", "module_changes", "issue_id", "issue_status", "bug_class", "files", "verification", "decisions", "risks", "memory_candidates", "supersedes")
 FORBIDDEN_EVENT_FIELDS = {"session_id", "thread_id", "task_name", "task_group", "raw_prompt", "raw_result", "reasoning", "chain_of_thought"}
-SENSITIVE_PATTERNS = (re.compile(r"(?<![A-Za-z0-9_-])(?:sk|rk|pk)-[A-Za-z0-9_-]{12,}"), re.compile(r"(?:api[_ -]?key|secret|password|token|cookie|credential)\s*[:=]\s*[^\s,;]{8,}", re.IGNORECASE), re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), re.compile(r"https?://[^\s/:]+:[^\s/@]+@", re.IGNORECASE), re.compile(r"(?<![A-Za-z0-9])/(?:Users|home)/[^\s]+", re.IGNORECASE), re.compile(r"(?<![A-Za-z0-9])[A-Z]:\\Users\\[^\s]+", re.IGNORECASE), re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b"))
+SENSITIVE_PATTERNS = (re.compile(r"(?<![A-Za-z0-9_-])(?:sk|rk|pk)-[A-Za-z0-9_-]{12,}"), re.compile(r"(?:api[_ -]?key|secret|password|token|cookie|credential)\s*[:=]\s*[^\s,;]{8,}", re.IGNORECASE), re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), re.compile(r"https?://[^\s/:]+:[^\s/@]+@", re.IGNORECASE), re.compile(r"(?<![A-Za-z0-9])(?:[A-Z]:)?[\\/](?:Users|home)[\\/][^\s]+", re.IGNORECASE), re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b"))
 
 
 def _relative(vault_path, path):
@@ -600,7 +600,7 @@ def main():
     arguments = parser.parse_args()
     audit = inspect_vault(arguments.vault.expanduser().resolve())
     if arguments.json:
-        print(json.dumps(audit, ensure_ascii=False, indent=2))
+        print(json.dumps(audit, indent=2))
     else:
         print(f"LLM Wiki lint: {audit['status'].upper()} — {audit['projects']} project folders, {audit['managed_files']} managed files, {audit['reachable_pages']} reachable pages, {audit['ai_memory']['events']} events, {audit['ai_memory']['projects']} indexed projects, {audit['ai_memory']['modules']} modules, {len(audit['errors'])} errors, {len(audit['warnings'])} warnings")
         for error in audit["errors"]:

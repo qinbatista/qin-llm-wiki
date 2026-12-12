@@ -56,8 +56,7 @@ MEMORY_SENSITIVE_PATTERNS = (
     re.compile(r"(?:api[_ -]?key|secret|password|token|cookie|credential)\s*[:=]\s*[^\s,;]{8,}", re.IGNORECASE),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"https?://[^\s/:]+:[^\s/@]+@", re.IGNORECASE),
-    re.compile(r"(?<![A-Za-z0-9])/(?:Users|home)/[^\s]+", re.IGNORECASE),
-    re.compile(r"(?<![A-Za-z0-9])[A-Z]:\\Users\\[^\s]+", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9])(?:[A-Z]:)?[\\/](?:Users|home)[\\/][^\s]+", re.IGNORECASE),
     re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b"),
 )
 
@@ -211,7 +210,7 @@ def _single_line(value, field_name, required=True, max_length=1200):
     text = re.sub(r"\s+", " ", str(value or "")).strip()
     if required and not text:
         raise ValueError(f"{field_name} is required")
-    home_markers = ("/" + "Users/", "C:" + "\\Users\\")
+    home_markers = ("/" + "Users/", "\\" + "Users" + "\\")
     if any(marker.lower() in text.lower() for marker in home_markers):
         raise ValueError(f"{field_name} must not contain a user home path")
     return text[:max_length]
@@ -1310,7 +1309,7 @@ def main():
         output = render_views(arguments.store, vault_path / "Recent Work.md", vault_path / "Memory Dashboard.md", vault_path / "Issues.md")
     else:
         output = memory_status(arguments.store)
-    print(json.dumps(output, ensure_ascii=False, separators=(",", ":")))
+    print(json.dumps(output, separators=(",", ":")))
 
 
 if __name__ == "__main__":

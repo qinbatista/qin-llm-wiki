@@ -201,8 +201,10 @@ class AIMemoryTests(unittest.TestCase):
                 find(file=invalid)
         command = [sys.executable, "-B", str(SCRIPT_PATH), "--store", str(self.store), "search",
                    "--project", "One", "--file", path, "--compact"]
-        result = subprocess.run(command, capture_output=True, check=True, **hidden_process_options())
+        result = subprocess.run(command, capture_output=True, check=True,
+                                env={**os.environ, "PYTHONIOENCODING": "ascii"}, **hidden_process_options())
         rows = json.loads(result.stdout)["matches"]
+        self.assertIn("src/工具.py", rows[-1]["files"])
         self.assertEqual([row["event_id"] for row in rows], [second, first])
         for row in rows:
             self.assertEqual(row["context_role"], "historical_evidence")
@@ -515,6 +517,7 @@ class AIMemoryTests(unittest.TestCase):
 
     def test_secret_guard_matches_lint_patterns_and_raw_windows_paths(self):
         private_values = [("api-key", "api key=" + "a" * 12), ("cookie", "cookie:" + "b" * 12), ("credential", "credential=" + "c" * 12), ("windows-home", "C:" + "\\" + "Users" + "\\" + "example" + "\\" + "private-project" + "\\" + "source.py")]
+        private_values.append(("rooted-windows", "\\" + "Users" + r"\example\source.py"))
         for pattern_name, private_value in private_values:
             with self.subTest(pattern=pattern_name), self.assertRaises(ValueError):
                 MEMORY.record_event("GameOne", "combat.damage", "verification", "Verified privacy contract", "Exercise the runtime privacy gate", "Focused checks pass", "passed", files=["src/combat.py"], verification=[private_value], events_path=self.store)

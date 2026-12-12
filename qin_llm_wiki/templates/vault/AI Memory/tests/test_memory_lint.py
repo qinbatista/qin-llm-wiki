@@ -190,6 +190,13 @@ class MemoryLintTests(unittest.TestCase):
 
     def test_malformed_cache_path_is_an_integrity_error(self):
         malformed_path = self.case_root / "Cache" / "tests" / "memory-only|Cache" / "evidence.json"
+        if os.name == "nt":
+            # Windows rejects this name before the scanner can see it.
+            from unittest.mock import patch
+            with patch.object(Path, "rglob", return_value=[malformed_path]):
+                errors = LINT.inspect_path_hygiene(self.case_root)
+            self.assertTrue(any("Malformed path component" in error for error in errors))
+            return
         malformed_path.parent.mkdir(parents=True)
         malformed_path.write_text("{}\n", encoding="utf-8")
         audit = LINT.inspect_vault(self.case_root)
@@ -325,7 +332,7 @@ class MemoryLintTests(unittest.TestCase):
 
     def test_windows_home_path_in_semantic_field_is_an_integrity_error(self):
         event = self._valid_event()
-        event["verification"] = ["C:" + "\\Users\\example\\private-project\\evidence.txt"]
+        event["verification"] = ["C:" + "\\" + "Users" + r"\example\private-project\evidence.txt"]
         self._write_events([event])
         _, errors = LINT.inspect_event_store(self.case_root / "AI Memory" / "events.jsonl")
         self.assertTrue(any("private or secret-like content is forbidden" in error for error in errors))
